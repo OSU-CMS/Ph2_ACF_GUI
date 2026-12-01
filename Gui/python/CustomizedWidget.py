@@ -88,6 +88,18 @@ class ModuleRegistryDataClient:
         self._module_json_cache = {}
         self._module_identity_cache = {}
         self._purdue_cache = {}
+        # When True, skip the CMS module registry JSON and use only the Purdue database
+        self.force_purdue = False
+
+    def set_force_purdue(self, force):
+        force = bool(force)
+        if force != self.force_purdue:
+            # Drop lookups made under the other mode so they are not reused
+            with self._cache_lock:
+                self._module_identity_cache.clear()
+            chip_data_cache.clear()
+        self.force_purdue = force
+        logger.info(f"Force Purdue database lookups: {self.force_purdue}")
 
     def _normalize_module_name(self, moduleName):
         return moduleName.strip().upper() if moduleName else ""
@@ -134,6 +146,10 @@ class ModuleRegistryDataClient:
     def find_module_identity(self, moduleName):
         moduleName_clean = self._normalize_module_name(moduleName)
         if not moduleName_clean:
+            return None, None
+
+        if self.force_purdue:
+            logger.debug(f"Skipping CMS module registry for {moduleName_clean}; Purdue database forced")
             return None, None
 
         cached = self._cache_get(self._module_identity_cache, moduleName_clean)
@@ -206,13 +222,20 @@ class ModuleRegistryDataClient:
                 mv = _normalize_hdi_version(moduleversion, default="1")
                 moduletype = _module_type_to_display(moduleType)
                 logger.info(f"Module type from CMS database: {moduletype}, HDI version: {mv}")
-                return {"type": moduletype, "HDIversion": f"{mv}"}
+                return {
+                    "type": moduletype,
+                    "HDIversion": f"{mv}",
+                    "isRotated": _parse_is_rotated(data.get("IS_ROTATED")),
+                    "nameLabel": name_label,
+                    "source": "cms",
+                }
             except Exception as e:
                 logger.warning(
                     f"Could not fetch module JSON for {name_label} from CMS: {e}. Trying Purdue..."
                 )
 
-        logger.warning(f"Module {moduleName} not found in CMS database. Trying Purdue...")
+        if not self.force_purdue:
+            logger.warning(f"Module {moduleName} not found in CMS database. Trying Purdue...")
         try:
             response = self.get_purdue_response(moduleName)
         except Exception as e:
@@ -238,7 +261,14 @@ class ModuleRegistryDataClient:
 
                 mv = _normalize_hdi_version(moduleversion, default=moduleversion)
                 logger.info(f"Module type from Purdue database: {moduletype}, HDI version: {mv}")
-                return {"type": moduletype, "HDIversion": f"{mv}"}
+                # Purdue data already includes any rotation corrections, so it has no IS_ROTATED field
+                return {
+                    "type": moduletype,
+                    "HDIversion": f"{mv}",
+                    "isRotated": None,
+                    "nameLabel": None,
+                    "source": "purdue",
+                }
 
         return None
 
@@ -267,6 +297,9 @@ def _normalize_hdi_version(version, default="1"):
     except Exception:
         return default
 
+
+def _parse_is_rotated(value: str) -> bool:
+    return value == "T"
 
 def _module_type_to_display(moduleType):
     if moduleType == "dual":
@@ -1331,6 +1364,18 @@ class BeBoardBox(QWidget):
             self.master.purdue_connected = False
             return None
 
+    def fetchOfficialName(self, moduleName):
+        # NAME_LABEL from the CMS central DB registry (cached), e.g. ITMOD-E-LD2-001-032
+        try:
+            name_label, _ = module_registry_client.find_module_identity(moduleName)
+        except Exception:
+            logger.warning(f"Could not look up official name for {moduleName}")
+            logger.debug(traceback.format_exc())
+            return ""
+        if not name_label:
+            logger.warning(f"No official name found for {moduleName} in the CMS module registry")
+        return name_label or ""
+
     def removeModule(self, module):
         self.ModuleList.remove(module)
         self.ChipWidgetDict.pop(module, None)
@@ -1353,7 +1398,7 @@ class BeBoardBox(QWidget):
 
     def getFirmwareDescription(self):
         module_types = []
-        for module in self.ModuleList:
+        for entry_index, module in enumerate(self.ModuleList):
             # Access the currently selected QtBeBoard object
             BeBoard = None
             for board in self.firmware:
@@ -1385,6 +1430,28 @@ class BeBoardBox(QWidget):
                         f"Error while adding Optical Group to BeBoard: {repr(e)}",
                     )
 
+            is_rotated = False
+            if "CROC" in module.getType() and "Quad" in module.getType():
+                module_metadata = self.fetchModuleTypeDB(module.getSerialNumber())
+                if module_metadata is None:
+                    return (
+                        None,
+                        f"Could not determine rotation status for {module.getSerialNumber()}.",
+                    )
+                if module_metadata.get("source") == "purdue":
+                    # Purdue data already includes any rotation corrections
+                    logger.info(
+                        f"Module {module.getSerialNumber()} metadata came from the Purdue database; "
+                        "rotation corrections already applied, using standard lane mapping."
+                    )
+                elif module_metadata.get("isRotated") is None:
+                    return (
+                        None,
+                        f"Could not determine rotation status for {module.getSerialNumber()}.",
+                    )
+                else:
+                    is_rotated = module_metadata["isRotated"]
+
             # Create a QtModule object based on the input data
             Module = QtModule(
                 moduleName=module.getSerialNumber(),
@@ -1392,7 +1459,11 @@ class BeBoardBox(QWidget):
                 moduleVersion=module.getVersion(),
                 hdiVersion=module.getHDIVersion(),
                 FMCPort=module.getFMCPort(),
+                isRotated=is_rotated,
+                officialName=self.fetchOfficialName(module.getSerialNumber()),
             )
+            # Entry order determines the TEC slot (see QtStartWindow._get_used_channels)
+            Module.setEntryIndex(entry_index)
             Module.setOpticalGroup(
                 OpticalGroup
             )  # Ignore this line, see explanation in Firmware.py
@@ -1917,6 +1988,9 @@ class SimpleBeBoardBox(QWidget):
                 moduleVersion=module.getVersion(module.getSerialNumber()),
                 hdiVersion=module_db_data["HDIversion"],
                 FMCPort=cable_properties["FMCPort"],
+                # Purdue data already includes rotation corrections (isRotated is None), so use the standard mapping
+                isRotated=bool(module_db_data.get("isRotated")),
+                officialName=module_db_data.get("nameLabel") or "",
             )
             Module.setOpticalGroup(
                 OpticalGroup
@@ -2013,4 +2087,3 @@ class SimpleBeBoardBox(QWidget):
     def on_ModuleFilled(self):
         self.FilledModuleList.append(self.ModuleList[-1])
         self.addModule()
-
