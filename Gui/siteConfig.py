@@ -3,7 +3,7 @@ import logging
 from MonitoringSettings import Monitor_SleepTime
 from pathlib import Path
 
-CONFIG_VER = 9
+CONFIG_VER = 10
 
 # Customize the logging configuration
 logging.basicConfig(
