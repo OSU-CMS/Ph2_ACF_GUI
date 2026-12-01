@@ -24,6 +24,16 @@ import traceback
 import requests
 import time
 import threading
+import json
+from pathlib import Path
+
+base_dir = Path(__file__).resolve().parent.parent
+cache_dir = base_dir / "jsonFiles"
+    
+with open(cache_dir / "instruments_osu_auto.json", "r") as f:
+    instruments_config = json.load(f)
+
+mapping = instruments_config["TEC->FC7_FMC_mapping"]
 
 from icicle.icicle.instrument_cluster import DummyInstrument
 import Gui.siteSettings as site_settings
@@ -42,6 +52,8 @@ from InnerTrackerTests.FESettings import (
 # from Gui.GUIutils.FirmwareUtil import *
 # from Gui.QtGUIutils.QtFwCheckDetails import *
 from Gui.python.CentralDBInterface import ExtractChipData
+
+from Gui.siteSettings import cooler
 
 from Gui.python.logging_config import get_logger
 
@@ -359,16 +371,19 @@ class ModuleBox(QWidget):
         PortLabel = QLabel("FMC port:")
         self.PortEdit = QLineEdit()
 
+        TECLabel = QLabel("TEC Slot:")
+        self.TECEdit = QLineEdit()
+
         TypeLabel = QLabel("Type:")
         self.TypeCombo = ClickOnlyComboBox()
         self.TypeCombo.addItems(ModuleType.values())
         TypeLabel.setBuddy(self.TypeCombo)
 
-        FC7Label = QLabel("FC7:")
-        self.FC7Combo = ClickOnlyComboBox()
-        self.FC7Combo.addItems([board.getBoardName() for board in self.firmware])
-        if self.FC7Combo.count() == 1:
-            self.FC7Combo.setDisabled(True)
+        #FC7Label = QLabel("FC7:") #delete this chunk
+        #self.FC7Combo = ClickOnlyComboBox()
+        #self.FC7Combo.addItems([board.getBoardName() for board in self.firmware])
+        #if self.FC7Combo.count() == 1:
+        #    self.FC7Combo.setDisabled(True) 
 
         VersionLabel = QLabel("CROC_Version:")
         self.VersionCombo = ClickOnlyComboBox()
@@ -382,16 +397,35 @@ class ModuleBox(QWidget):
 
         self.mainLayout.addWidget(SerialLabel, 0, 0, 1, 1)
         self.mainLayout.addWidget(self.SerialEdit, 0, 1, 1, 1)
-        self.mainLayout.addWidget(FC7Label, 0, 4, 1, 1)
-        self.mainLayout.addWidget(self.FC7Combo, 0, 5, 1, 1)
-        self.mainLayout.addWidget(PortLabel, 0, 6, 1, 1)
-        self.mainLayout.addWidget(self.PortEdit, 0, 7, 1, 1)
-        self.mainLayout.addWidget(TypeLabel, 0, 8, 1, 1)
-        self.mainLayout.addWidget(self.TypeCombo, 0, 9, 1, 1)
-        # self.mainLayout.addWidget(VersionLabel, 0, 10, 1, 1)
-        self.mainLayout.addWidget(self.VersionCombo, 0, 11, 1, 1)
-        self.mainLayout.addWidget(HDIVersionLabel, 0, 12, 1, 1)
-        self.mainLayout.addWidget(self.HDIVersionCombo, 0, 13, 1, 1)
+
+        #self.mainLayout.addWidget(FC7Label, 0, 4, 1, 1) 
+        #self.mainLayout.addWidget(self.FC7Combo, 0, 5, 1, 1) #delete this chunk
+        #self.mainLayout.addWidget(PortLabel, 0, 6, 1, 1)
+        #self.mainLayout.addWidget(self.PortEdit, 0, 7, 1, 1)
+
+        logger.debug("cooler = %s", cooler)
+
+        if cooler == "Tessie":
+            logger.debug("Using Tessie mode for module box layout")
+            self.mainLayout.addWidget(TECLabel, 0, 2, 1, 1)
+            self.mainLayout.addWidget(self.TECEdit, 0, 3, 1, 1)
+            self.mainLayout.addWidget(TypeLabel, 0, 4, 1, 1)
+            self.mainLayout.addWidget(self.TypeCombo, 0, 5, 1, 1)
+            # self.mainLayout.addWidget(VersionLabel, 0, 6, 1, 1)
+            self.mainLayout.addWidget(self.VersionCombo, 0, 7, 1, 1)
+            self.mainLayout.addWidget(HDIVersionLabel, 0, 8, 1, 1)
+            self.mainLayout.addWidget(self.HDIVersionCombo, 0, 9, 1, 1)
+        elif cooler == "Manual":
+            logger.debug("Using Manual mode for module box layout")
+            self.mainLayout.addWidget(PortLabel, 0, 2, 1, 1)
+            self.mainLayout.addWidget(self.PortEdit, 0, 3, 1, 1)
+            self.PortEdit.setText("0")
+            self.mainLayout.addWidget(TypeLabel, 0, 4, 1, 1)
+            self.mainLayout.addWidget(self.TypeCombo, 0, 5, 1, 1)
+            # self.mainLayout.addWidget(VersionLabel, 0, 6, 1, 1)
+            self.mainLayout.addWidget(self.VersionCombo, 0, 7, 1, 1)
+            self.mainLayout.addWidget(HDIVersionLabel, 0, 8, 1, 1)
+            self.mainLayout.addWidget(self.HDIVersionCombo, 0, 9, 1, 1)
 
     def setType(self):
         # this method is created to set moudle type under online mode and comboBox is hidden
@@ -432,10 +466,24 @@ class ModuleBox(QWidget):
         return self.checkPort(int(self.getFMCPort()))
 
     def getFC7(self):
-        return self.FC7Combo.currentText()
+        TEC = self.TECEdit.text()
+
+        if cooler == "Manual":
+            return "fc7.board.1"
+        elif cooler == "Tessie":
+            return mapping[TEC][0]
+
+        #return self.FC7Combo.currentText() #delete this
 
     def getFMCPort(self):
-        return self.PortEdit.text()
+        TEC = self.TECEdit.text()
+
+        if cooler == "Manual":
+            return self.PortEdit.text()
+        elif cooler == "Tessie":
+            return mapping[TEC][1]
+
+        #return self.PortEdit.text() #delete this
 
     def getType(self):
         return self.TypeCombo.currentText()
@@ -1264,9 +1312,10 @@ class BeBoardBox(QWidget):
     # Mapping of field names to widget attribute names
     _FOCUS_FIELD_MAP = {
         "serial": "SerialEdit",
-        "port": "PortEdit",
+        #"port": "PortEdit",
+        "TEC": "TECEdit",
         "type": "TypeCombo",
-        "fc7": "FC7Combo",
+        #"fc7": "FC7Combo",
         "version": "VersionCombo",
         "hdi": "HDIVersionCombo",
     }
