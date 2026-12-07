@@ -109,10 +109,13 @@ class SLDOCurveWorker(QThread):
 
     def runWithADC(self) -> None:
         """
-        Run thread that will ramp up the LV while measuring from the multimeter, then ramp down doing the same thing.
-        Combine the two list of measurments and return that from the function.
+        Run thread that ramps the LV up to the target current without measuring, then ramps
+        it back down while measuring with the ADC board (and the GADC, except in the Fast scan).
 
-        measure: emitted after VI curve of each pin contains array of MM measurements
+        Results keep the 6-row layout (up current, up Vin, up VDD, down current, down Vin, down VDD);
+        the ramp-up rows are NaN since nothing is measured on the way up.
+
+        measure: emitted after VI curve of each pin contains array of ADC measurements
         progress: emitted after each cycle of the LV sweep
         """
         # Initialize a list to store the results
@@ -130,21 +133,16 @@ class SLDOCurveWorker(QThread):
         logger.info("Turned off the LV and HV")
 
         self.instruments.lv_on(current=self.starting_current, voltage=self.max_voltage)
-        # sweep from the starting current to the target current, preliminary data processing
-        data_up = self.instruments.lv_sweep(
+        # ramp from the starting current to the target current without measuring
+        self.instruments.lv_sweep(
             target=self.target_current,
             delay=self.delay,
             step_size=self.step_size,
-            measure=True,
-            measure_function=self.measureADCup,
-            measure_args={},
+            measure=False,
             set_property="current",
         )
 
-        self.determineLVIndex(data_up)
-        data_up = data_up[self.LV_index][1]
-
-        # sweep from the target current to the starting current, preliminary data processing
+        # sweep from the target current to the starting current, measuring at each step
         data_down = self.instruments.lv_sweep(
             target=self.starting_current,
             delay=self.delay,
@@ -153,47 +151,48 @@ class SLDOCurveWorker(QThread):
             measure_function=self.measureADCdown,
             measure_args={},
             set_property="current",
-        )[self.LV_index][1]
+        )
+        self.determineLVIndex(data_down)
+        data_down = data_down[self.LV_index][1]
         self.instruments.lv_off()
 
-        # extract lv voltage and lv current
-        Currents_Up = [res[5] for res in data_up]
+        # extract lv current
         Currents_Down = [res[5] for res in data_down]
+        # placeholder for the (unmeasured) ramp-up rows
+        no_data = np.full(len(data_down), np.nan)
 
         #Indexing for pin voltages
         index = 6
         pin10index = index + list(self.adc_board._pin_map.keys()).index(10)
-        LV_Voltage_Up = [res[pin10index] for res in data_up]
         LV_Voltage_Down = [res[pin10index] for res in data_down]
-        
-        ### The structure of self.testhandler.VDDDup[channel][chip] os that it is a list of dictionaries
+
+        ### The structure of self.testhandler.VDDDdown[channel][chip] is a dictionary
         ### where the keys are the current and the values are the voltage read from the GADC.
         for channel in self.instruments._module_dict:
-            for chip in self.testhandler.VDDDup[channel]:
-                VDDDupData = np.array([list(self.testhandler.VDDDup[channel][chip].keys()), list(self.testhandler.VINDup[channel][chip].values()), list(self.testhandler.VDDDup[channel][chip].values())])
-                VDDDdownData = np.array([list(self.testhandler.VDDDdown[channel][chip].keys()), list(self.testhandler.VINDdown[channel][chip].values()), list(self.testhandler.VDDDdown[channel][chip].values())])
-                VDDAupData = np.array([list(self.testhandler.VDDAup[channel][chip].keys()), list(self.testhandler.VINAup[channel][chip].values()), list(self.testhandler.VDDAup[channel][chip].values())])
-                VDDAdownData = np.array([list(self.testhandler.VDDAdown[channel][chip].keys()), list(self.testhandler.VINAdown[channel][chip].values()), list(self.testhandler.VDDAdown[channel][chip].values())])
-                VDDDresults = np.concatenate((VDDDupData, VDDDdownData), axis=0)
-                VDDAresults = np.concatenate((VDDAupData, VDDAdownData), axis=0)
+            for chip in self.testhandler.VDDDdown[channel]:
+                for datatype in ("VDDD", "VDDA"):
+                    vdd = getattr(self.testhandler, f"{datatype}down")[channel][chip]
+                    vin = getattr(self.testhandler, f"VIN{datatype[-1]}down")[channel].get(chip, {})
+                    currents = [c for c in vdd if c in vin]
+                    if not currents:
+                        continue
+                    gadc_no_data = [np.nan] * len(currents)
+                    results = np.array([
+                        gadc_no_data, gadc_no_data, gadc_no_data,
+                        currents, [vin[c] for c in currents], [vdd[c] for c in currents],
+                    ])
+                    self.measure.emit(results, "{0}_ROC{1}".format(datatype, chip), "GADC")
 
-                self.measure.emit(VDDDresults, "VDDD_ROC{0}".format(chip), "GADC")
-                self.measure.emit(VDDAresults, "VDDA_ROC{0}".format(chip), "GADC")
-
-        print("LV Voltages Up: {0}\nLV Voltages Down: {1}".format(
-            LV_Voltage_Up, LV_Voltage_Down
-        ))
+        print("LV Voltages Down: {0}".format(LV_Voltage_Down))
         print("Pin map used: {0}".format(self.adc_board._pin_map))
 
         for name in self.adc_board._pin_map.values():
             if index != pin10index:
                 print('the name of the pin is {0}'.format(name))
-                ADC_Voltage_Up = [res[index] for res in data_up]
-                result_up = np.array([Currents_Up, LV_Voltage_Up, ADC_Voltage_Up])
+                result_up = np.array([no_data, no_data, no_data])
                 ADC_Voltage_Down = [res[index] for res in data_down]
                 result_down = np.array([Currents_Down, LV_Voltage_Down, ADC_Voltage_Down])
-                print("ADC Voltages Up: {0}\nADC Voltages Down: {1}".format(
-                    ADC_Voltage_Up, ADC_Voltage_Down))
+                print("ADC Voltages Down: {0}".format(ADC_Voltage_Down))
                 index += 1
             else:
                 index += 1
@@ -205,15 +204,6 @@ class SLDOCurveWorker(QThread):
             self.measure.emit(results, name, "PROBE")
 
         self.finishedSignal.emit()
-
-    def measureADCup(self, no_lock=True, *args, **kwargs):
-        self.updateProgress(1)
-        ls = []
-        if "Fast" not in self.testhandler.currentTest:
-            self.testhandler.GADC_execute_each_step(upOrDown='up',total_steps=self.Nsteps)
-        for pin in self.adc_board._pin_map.keys():
-            ls.append(self.adc_board.query_channel(pin))
-        return ls
 
     def measureADCdown(self, no_lock=True, *args, **kwargs):
         self.updateProgress(1)
@@ -238,10 +228,9 @@ class SLDOCurveWorker(QThread):
             + 1
         )
         num_sweeps = (
-            2
-            * nLoops
+            nLoops
             * sum(1 for key in self.instruments._instrument_dict.keys() if "lv" in key)
-        )  # number of LVs connected, each LV gets its own sweep
+        )  # number of LVs connected, each LV gets its own sweep (only the ramp-down is measured)
         percentStep = 100 / (num_steps * num_sweeps)
         self.progressSignal.emit("SLDOScan", percentStep)
 

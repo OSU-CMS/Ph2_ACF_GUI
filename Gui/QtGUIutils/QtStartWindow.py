@@ -37,7 +37,8 @@ from Gui.siteSettings import (
 )
 from icicle.icicle.instrument_cluster import DummyInstrument
 from Gui.QtGUIutils.TestSearchCombo import configure_test_combo
-from InnerTrackerTests.TestSequences import TestList
+from InnerTrackerTests.TestSequences import TestList, ManualControlTestList
+import Gui.siteSettings as site_settings
 
 
 logger = get_logger(__name__)
@@ -263,14 +264,11 @@ class QtStartWindow(QWidget):
         testlayout = QGridLayout()
         TestLabel = QLabel("Test:")
         self.TestCombo = QComboBox()
-        self.TestList = TestList
-        if not self.master.instruments:
-            if "AllScan" in self.TestList:
-                self.TestList.remove("AllScan")
-            if "QuickTest" in self.TestList:
-                self.TestList.remove("QuickTest")
-            if "FullSequence" in self.TestList:
-                self.TestList.remove("FullSequence")
+        if site_settings.manual_powersupply_control:
+            # Manual power control: only single tests that don't drive LV/HV
+            self.TestList = list(ManualControlTestList)
+        else:
+            self.TestList = list(TestList)
 
         self.TestCombo.addItems(self.TestList)
         try:
@@ -681,6 +679,16 @@ class QtStartWindow(QWidget):
             print(beboard)
 
         self.info = self.TestCombo.currentText()
+        if self.info not in self.TestList:
+            if site_settings.manual_powersupply_control:
+                message = (
+                    f"'{self.info}' is not available with manual power control. "
+                    "Only single tests that don't control LV/HV can be run."
+                )
+            else:
+                message = f"'{self.info}' is not a valid test."
+            self.master.errorMessageBoxSignal.emit(message)
+            return
 
         self.runFlag = True
         self.master.BeBoardWidget = self.BeBoardWidget
@@ -697,7 +705,7 @@ class QtStartWindow(QWidget):
         if UI_testing:
             logger.info("UI testing mode enabled. Skipping instrument cluster configuration.")
             return
-        if hasattr(self.master, 'instruments') and 'auto' in json_setup:
+        if self.master.instruments and 'auto' in json_setup:
             logger.info("Automatically setting instrument cluster channels.")
             self._update_module_dict(UsedChannels=self._get_used_channels())
 
@@ -723,7 +731,7 @@ class QtStartWindow(QWidget):
 
     def set_default_temperature(self):
         """Set the temperature of every active TEC to the default temperature if 'Tessie' is chosen as the cooler."""
-        if cooler == "Tessie":
+        if cooler == "Tessie" and self.master.instruments:
             try:
                 default_temperature = icicle_instrument_setup["instrument_dict"]["cb"]["default_temperature"]
                 self.master.instruments.cb_on(temperature = default_temperature)

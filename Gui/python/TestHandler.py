@@ -2,6 +2,7 @@ from PyQt5 import QtCore
 from PyQt5.QtCore import pyqtSignal, QObject, QProcess, Qt, QTimer
 from PyQt5.QtGui import QBrush, QColor, QFont
 from PyQt5.QtWidgets import (
+    QApplication,
     QMessageBox,
     QTableWidget,
     QTableWidgetItem,
@@ -75,6 +76,17 @@ from InnerTrackerTests.QCSettings import CAL_EDGE_ADDEND
 
 logger = get_logger(__name__)
 
+# Test sequences in which SLDOScan_GADC measures only on the ramp-down, using
+# site_settings.SLDOScan_GADC_RampDown. "SLDOScan_GADC" itself covers running it
+# as a single test (self.info is then the test name). Any sequence not listed
+# here runs the original up+down scan with site_settings.SLDOScan_GADC.
+SLDO_GADC_RAMP_DOWN_SEQUENCES = {
+    "Common_FullPerformance_Test",
+    "Common_FullPerformance_Test_Fast",
+    "Common_Functional_Test",
+    "SLDOScan_GADC",
+}
+
 INJECTION_DELAY_TESTS = {
     "InjectionDelay",
     "InjectionDelay_coupled",
@@ -109,6 +121,11 @@ class DummyInstrumentCluster:
 
     def status(self):
         return {}
+
+    # Falsy so that `if self.instruments:` guards skip LV/HV control
+    # under manual power supply control.
+    def __bool__(self):
+        return False
 
     def __getattr__(self, name):
         def _noop(*args, **kwargs):
@@ -723,9 +740,12 @@ class TestHandler(QObject):
         self,
         upOrDown: str,
         total_steps: int,
-        physics_seconds: int = site_settings.SLDOScan_GADC["physics seconds"],
+        physics_seconds: int = None,
         fc7_index: int = 0,
     ) -> None:
+        cfg = self.activeSLDOGADCConfig()
+        if physics_seconds is None:
+            physics_seconds = cfg["physics seconds"]
         GADC_processes = [
             QProcess() for _ in self.instruments._module_dict
         ]  # loops through channels
@@ -738,9 +758,9 @@ class TestHandler(QObject):
             )
             if (
                 current
-                < site_settings.SLDOScan_GADC[
-                    self.master.module_in_use.split(" ")[-1].lower()
-                ]["starting current"]
+                < cfg[self.master.module_in_use.split(" ")[-1].lower()][
+                    "starting current"
+                ]
             ):
                 continue
             print(f"Beginning physics test at {voltage}V and {current}A")
@@ -776,13 +796,17 @@ class TestHandler(QObject):
             )
 
         for process, firmware in zip(GADC_processes, self.firmware):
-            if process.state() != QProcess.NotRunning:
-                result = process.waitForFinished(-1)  # waits indefinitely
-                if not result:
-                    logger.error(
-                        f"Ph2_ACF physics test on {firmware.getBoardName()} didn't excute correctly."
-                    )
-                    process.kill()
+            # Wait in short chunks so SLDOScan_GADC's runtime label keeps ticking.
+            # Only touch widgets for SLDOScan_GADC: the probe-card SLDOScan calls this
+            # from its worker thread, where GUI updates are not allowed.
+            while process.state() != QProcess.NotRunning:
+                process.waitForFinished(200)
+                if self.currentTest == "SLDOScan_GADC":
+                    self.updateRuntimeLabel()
+            if process.exitStatus() == QProcess.CrashExit:
+                logger.error(
+                    f"Ph2_ACF physics test on {firmware.getBoardName()} didn't excute correctly."
+                )
 
         if self.currentTest == "SLDOScan_GADC":
             self.ProgressValue += 1
@@ -790,6 +814,130 @@ class TestHandler(QObject):
                 self.runwindow.ResultWidget.ProgressBars[i][
                     self.testIndexTracker
                 ].setValue(100 * self.ProgressValue / total_steps)
+            self.updateRuntimeLabel()
+
+    def updateRuntimeLabel(self):
+        """Show the current test's elapsed time next to its progress bar.
+
+        Used by scans that update their progress bar directly instead of through
+        Ph2_ACF output or updateProgress (e.g. SLDOScan_GADC). Those run on the GUI
+        thread and block the event loop, so process events here to let the layout
+        resize the (initially empty) label before it is drawn.
+        """
+        if self.starttime is None:
+            return
+        text = "{0} s".format(round(time.time() - self.starttime, 1))
+        for i in range(len(self.firmware)):
+            self.runwindow.ResultWidget.runtimes[i][self.testIndexTracker].setText(text)
+        QApplication.processEvents()
+
+    def isSLDOGADCRampDownOnly(self):
+        """True when SLDOScan_GADC should run in ramp-down-only mode for this sequence."""
+        return (
+            self.currentTest == "SLDOScan_GADC"
+            and self.info in SLDO_GADC_RAMP_DOWN_SEQUENCES
+        )
+
+    def runSLDOScanGADCRampDown(self):
+        """Ramp-down-only mode of SLDOScan_GADC (see SLDO_GADC_RAMP_DOWN_SEQUENCES).
+
+        Ramps up to the target current without measuring, then takes a GADC
+        reading at each step on the way back down. Uses
+        site_settings.SLDOScan_GADC_RampDown, so the probe-card SLDOScan and the
+        normal up+down SLDOScan_GADC (which share SLDOScan_GADC) are unaffected.
+        """
+        self.resetSLDOGADCData()
+
+        starting_voltages = [
+            np.abs(getattr(module["hv"], "voltage"))
+            for module in self.instruments._module_dict.values()
+        ]
+        self.instruments.hv_off(
+            execute_each_step=lambda: self.ramp_progress_bar(starting_voltages)
+        )
+
+        module_key = self.master.module_in_use.split(" ")[-1].lower()
+        if module_key not in ("1x2", "quad"):
+            logger.error(
+                'Module type does not contain "1x2" or "quad". Running ramp-down SLDOScan_GADC as 1x2.'
+            )
+            module_key = "1x2"
+        scan_cfg = site_settings.SLDOScan_GADC_RampDown[module_key]
+
+        self.ProgressValue = 0
+        total_steps = 1 + np.ceil(
+            np.abs(scan_cfg["target current"] - scan_cfg["starting current"])
+            / scan_cfg["step size"]
+        )
+        for i in range(len(self.firmware)):
+            self.runwindow.ResultWidget.ProgressBars[i][
+                self.testIndexTracker
+            ].setValue(0)
+
+        self.instruments.lv_on(
+            voltage=scan_cfg["voltage"],
+            current=scan_cfg["starting current"],
+        )
+
+        # Ramp up without measuring
+        self.instruments.lv_sweep(
+            target=scan_cfg["target current"],
+            delay=0.1,
+            set_property="current",
+            measure=False,
+            step_size=scan_cfg["step size"],
+        )
+        self.updateRuntimeLabel()
+
+        # Measure with the GADC at each step on the way down
+        self.instruments.lv_sweep(
+            target=scan_cfg["starting current"],
+            delay=0.1,
+            set_property="current",
+            measure=True,
+            step_size=scan_cfg["step size"],
+            execute_each_step=lambda: self.GADC_execute_each_step(
+                "down", total_steps
+            ),
+        )
+
+        self.instruments.lv_off()
+
+        for i in range(len(self.firmware)):
+            self.runwindow.ResultWidget.ProgressBars[i][
+                self.testIndexTracker
+            ].setValue(100)
+        self.updateRuntimeLabel()
+
+        # Build plot rows from the recorded GADC data (keyed by set current) rather
+        # than lv_sweep's return value, which differs between icicle versions.
+        # The CSV keeps the usual 6-row layout (up rows, then down rows); the
+        # ramp-up rows are NaN since nothing is measured on the way up.
+        for datatype in ("VDDD", "VDDA"):
+            vdd_data = getattr(self, f"{datatype}down")
+            vin_data = getattr(self, f"VIN{datatype[-1]}down")
+            for channel in self.instruments._module_dict:
+                for chip in vdd_data[channel]:
+                    vin_chip = vin_data[channel].get(chip, {})
+                    currents = [c for c in vdd_data[channel][chip] if c in vin_chip]
+                    if not currents:
+                        logger.warning(
+                            f"No GADC {datatype} ramp-down data for chip {chip} on {channel}"
+                        )
+                        continue
+                    no_data = [float("nan")] * len(currents)
+                    data = [
+                        no_data,
+                        no_data,
+                        no_data,
+                        currents,
+                        [float(vin_chip[c]) for c in currents],
+                        [float(vdd_data[channel][chip][c]) for c in currents],
+                    ]
+                    self.makeSLDOPlot(
+                        data, f"{datatype}_ROC{int(chip)}", "GADC"
+                    )
+        self.SLDOScanFinished()
 
     def runSingleTest(self, testName, nextTest=None):
         self.starttime = time.time()
@@ -843,6 +991,10 @@ class TestHandler(QObject):
         #     self.outputfile = open(self.outputFile, "a")
         # else:
         #     self.outputfile = open(self.outputFile, "w")
+
+        if testName == "SLDOScan_GADC" and self.isSLDOGADCRampDownOnly():
+            self.runSLDOScanGADCRampDown()
+            return
 
         if testName == "SLDOScan_GADC":
             starting_voltages = [
@@ -988,6 +1140,7 @@ class TestHandler(QObject):
         if "SLDOScan" in testName and "GADC" not in testName:
             self.currentTest = testName
             self.configTest()
+            self.resetSLDOGADCData()
             self.SLDOScanData = []
             self.SLDOProgressValue = 0
             self.SLDOScanHandler = SLDOCurveHandler(
@@ -2262,9 +2415,32 @@ created by Ph2_ACF is empty."
     #         self.runwindow.ConsoleViews[fc7_index].repaint()
 
     #     self.readingOutput = False
+    def activeSLDOGADCConfig(self):
+        """Site settings dict for the running GADC SLDO scan.
+
+        The probe-card SLDOScan and SLDOScan_GADC share SLDOScan_GADC;
+        ramp-down-only mode has its own dict so it can't change their behaviour.
+        """
+        if self.isSLDOGADCRampDownOnly():
+            return site_settings.SLDOScan_GADC_RampDown
+        return site_settings.SLDOScan_GADC
+
+    def resetSLDOGADCData(self):
+        """Clear GADC SLDO measurements and SLDO CSV list left over from earlier scans."""
+        for name in ("VDDD", "VDDA", "VIND", "VINA", "INTERNAL_NTC_ABS"):
+            for direction in ("up", "down"):
+                for suffix in ("", "Error"):
+                    setattr(
+                        self,
+                        f"{name}{direction}{suffix}",
+                        {channel: {} for channel in self.instruments._module_dict},
+                    )
+        self.GADC_meas_chip = None
+        self.SLDOfilelist = []
+
     def shouldStoreSLDOTemperature(self, current):
         module_key = self.master.module_in_use.split(" ")[-1].lower()
-        cfg = site_settings.SLDOScan_GADC[module_key]
+        cfg = self.activeSLDOGADCConfig()[module_key]
 
         return (
             np.isclose(current, cfg["starting current"])
@@ -2627,6 +2803,8 @@ created by Ph2_ACF is empty."
 
         tree.write(xml_path)
     def makeSLDOPlot(self, total_result: np.ndarray, pin: str, method: str):
+        """total_result rows: up current, up Vin, up VDD, down current, down Vin, down VDD.
+        Ramp-up rows that are all NaN (ramp-down-only scans) are not plotted."""
         for module in self.enabled_modules():
             moduleName = module.getModuleName()
             fc7name = module.getOpticalGroup().getBeBoard().getBoardName()
@@ -2644,18 +2822,19 @@ created by Ph2_ACF is empty."
 
             # Make the actual graph
             plt.figure()
-            plt.plot(
-                total_result_stacked[0],
-                total_result_stacked[1],
-                "-x",
-                label="module input voltage (up)",
-            )
-            plt.plot(
-                total_result_stacked[0],
-                total_result_stacked[2],
-                "-x",
-                label=f"{pin} (up)",
-            )
+            if not np.all(np.isnan(total_result_stacked[0])):
+                plt.plot(
+                    total_result_stacked[0],
+                    total_result_stacked[1],
+                    "-x",
+                    label="module input voltage (up)",
+                )
+                plt.plot(
+                    total_result_stacked[0],
+                    total_result_stacked[2],
+                    "-x",
+                    label=f"{pin} (up)",
+                )
             plt.plot(
                 total_result_stacked[3],
                 total_result_stacked[4],
@@ -2871,22 +3050,28 @@ created by Ph2_ACF is empty."
 
     def SLDOScanFinished(self):
         for channel in self.instruments._module_dict:
-            for chip in self.INTERNAL_NTC_ABSup[channel]:
-                if (
-                    chip not in self.INTERNAL_NTC_ABSdown[channel]
-                    or chip not in self.INTERNAL_NTC_ABSupError[channel]
-                    or chip not in self.INTERNAL_NTC_ABSdownError[channel]
-                ):
+            for chip in self.INTERNAL_NTC_ABSdown[channel]:
+                if chip not in self.INTERNAL_NTC_ABSdownError[channel]:
                     continue
-
-                temperature_data = [
-                    list(self.INTERNAL_NTC_ABSup[channel][chip].keys()),
-                    list(self.INTERNAL_NTC_ABSup[channel][chip].values()),
-                    list(self.INTERNAL_NTC_ABSupError[channel][chip].values()),
+                down_rows = [
                     list(self.INTERNAL_NTC_ABSdown[channel][chip].keys()),
                     list(self.INTERNAL_NTC_ABSdown[channel][chip].values()),
                     list(self.INTERNAL_NTC_ABSdownError[channel][chip].values()),
                 ]
+                if (
+                    chip in self.INTERNAL_NTC_ABSup[channel]
+                    and chip in self.INTERNAL_NTC_ABSupError[channel]
+                ):
+                    up_rows = [
+                        list(self.INTERNAL_NTC_ABSup[channel][chip].keys()),
+                        list(self.INTERNAL_NTC_ABSup[channel][chip].values()),
+                        list(self.INTERNAL_NTC_ABSupError[channel][chip].values()),
+                    ]
+                else:
+                    # Ramp-down-only scan: keep the 6-row layout with NaN up rows
+                    no_data = [float("nan")] * len(down_rows[0])
+                    up_rows = [no_data, no_data, no_data]
+                temperature_data = up_rows + down_rows
                 if not all(len(row) == len(temperature_data[0]) for row in temperature_data):
                     continue
                 self.makeSLDOTemperatureCSV(temperature_data, str(chip), "GADC")
