@@ -303,6 +303,20 @@ class QtApplication(QWidget):
         self.forcePurdueCheckBox.setMaximumHeight(30)
         self.forcePurdueCheckBox.setChecked(module_registry_client.force_purdue)
 
+        self.manualPowerCheckBox = QCheckBox(
+            "Manual power control (I will set LV, HV and cooling myself)"
+        )
+        self.manualPowerCheckBox.setMaximumHeight(30)
+        self.manualPowerCheckBox.setToolTip(
+            "The GUI will not connect to or control the power supplies or coldbox.\n"
+            "Only single tests that don't ramp LV or HV (no IVCurve, SLDOScan or\n"
+            "TrimbitScan) can be run. Requires an expert login."
+        )
+        self.manualPowerCheckBox.setChecked(site_settings.manual_powersupply_control)
+        if UI_testing:
+            self.manualPowerCheckBox.setChecked(True)
+            self.manualPowerCheckBox.setDisabled(True)
+
         button_login = QPushButton("&Login")
         button_login.setDefault(True)
         button_login.clicked.connect(self.checkLogin)
@@ -315,6 +329,7 @@ class QtApplication(QWidget):
         layout.addWidget(PasswordLabel, 2, 1, 1, 1, Qt.AlignRight)
         layout.addWidget(self.PasswordEdit, 2, 2, 1, 2)
         layout.addWidget(self.forcePurdueCheckBox, 3, 2, 1, 2)
+        layout.addWidget(self.manualPowerCheckBox, 4, 2, 1, 2)
 
         layout.addWidget(button_login, 6, 1, 1, 3)
         layout.setRowMinimumHeight(6, 50)
@@ -369,6 +384,16 @@ class QtApplication(QWidget):
 
     def checkLogin(self):
         module_registry_client.set_force_purdue(self.forcePurdueCheckBox.isChecked())
+        # Applies for the whole session; every site_settings.manual_powersupply_control
+        # check reads this module attribute.
+        site_settings.manual_powersupply_control = (
+            self.manualPowerCheckBox.isChecked() or UI_testing
+        )
+        if site_settings.manual_powersupply_control and self.instruments:
+            # Drop any cluster left over from a previous session so this
+            # session never drives the supplies. Their state is left untouched.
+            logger.info("Manual power control selected: releasing instrument cluster")
+            self.instruments = None
         expert_string = "_*"
         if self.UsernameEdit.text() not in ["local", "localexpert"]:
             print("Connecting to Panthera...")
@@ -403,6 +428,8 @@ class QtApplication(QWidget):
             else:
                 self.expertMode = False
 
+            if not self.manualModeAllowed():
+                return
             self.destroyLogin()
             if self.expertMode:
                 logger.debug("Entering Expert GUI")
@@ -425,6 +452,8 @@ class QtApplication(QWidget):
             self.panthera_connected = False
             self.purdue_connected = self.checkDatabaseConnection()
 
+            if not self.manualModeAllowed():
+                return
             self.destroyLogin()
             if self.expertMode:
                 logger.debug("Entering Expert GUI")
@@ -434,6 +463,21 @@ class QtApplication(QWidget):
                 logger.debug("FwDict: {}".format(self.FwDict))
                 logger.debug("Entering Simplified GUI")
                 self.createSimplifiedMain()
+
+    def manualModeAllowed(self):
+        """Manual power control only supports single tests, which are only
+        available in the expert GUI."""
+        if site_settings.manual_powersupply_control and not self.expertMode:
+            QMessageBox.information(
+                None,
+                "Manual Power Control",
+                "Manual power control is only available in the expert GUI, since it "
+                "only supports single tests.\n\nLog in with an expert account or "
+                "uncheck manual power control.",
+                QMessageBox.Ok,
+            )
+            return False
+        return True
 
     def checkDatabaseConnection(self):
         status = False
@@ -1389,6 +1433,9 @@ class QtApplication(QWidget):
     def GlobalStop(self):
         print("Critical status detected: Emitting Global Stop signal")
         self.globalStop.emit()
+        if not self.instruments:
+            logger.info("Manual power control: you must turn off the power supplies yourself")
+            return
         try:
             self.instruments.off()
             if self.expertMode:
@@ -1407,15 +1454,17 @@ class QtApplication(QWidget):
     ##  Main page and related functions  (END)
     ###############################################################
     def manual_control_warning(self, parent=None):
-        if not self.instruments:
+        if site_settings.manual_powersupply_control:
             message_box = QMessageBox(parent or self)
             message_box.setIcon(QMessageBox.Warning)
             message_box.setWindowTitle("Manual Control")
             message_box.setText(
-                "You have opted for manual power supply "
-                "control. If this is incorrect edit "
-                "icicle_instrument_setup in siteConfig.py. "
-                "Otherwise, proceed at your own risk"
+                "You have opted for manual power supply control. "
+                "The GUI will not turn LV, HV or cooling on or off; "
+                "set them yourself before starting a test.\n\n"
+                "Only single tests that don't ramp LV or HV are available. "
+                "If this is incorrect, log out and uncheck manual power control "
+                "on the login screen."
             )
             message_box.setStandardButtons(QMessageBox.Ok)
             message_box.setWindowModality(Qt.WindowModal)

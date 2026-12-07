@@ -122,6 +122,26 @@ SLDOScan_GADC = {
     "multipliers":{"VDD":2, "VIN":4}
 }
 
+# Settings for SLDOScan_GADC when it runs in ramp-down-only mode (FullPerformance
+# sequences, see SLDO_GADC_RAMP_DOWN_SEQUENCES in TestHandler.py): ramps up to the
+# target current without measuring, then measures on the way down to the starting current.
+# Kept separate from SLDOScan_GADC, which the probe-card SLDOScan also uses.
+SLDOScan_GADC_RampDown = {
+    "1x2":{
+		"voltage":2.98,
+		"starting current":2.5,
+		"target current":6.0,
+		"step size":.2
+	},
+	"quad":{
+		"voltage":2.98,
+		"starting current":6.0,
+		"target current":10.0,
+		"step size":.2
+	},
+    "physics seconds": 1.5*int(Monitor_SleepTime['SLDOScan_GADC'])/1000,
+}
+
 Trimbit_GADC = {
     "physics seconds": 1.5*int(Monitor_SleepTime['TrimbitScan_GADC'])/1000,
 	"multipliers":{"VDD":2}
