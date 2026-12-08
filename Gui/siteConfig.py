@@ -140,6 +140,8 @@ SLDOScan_GADC_RampDown = {
 		"step size":.2
 	},
     "physics seconds": 1.5*int(Monitor_SleepTime['SLDOScan_GADC'])/1000,
+    # Wait after each current change before measuring (all LV channels step together)
+    "settle seconds": 1.0,
 }
 
 Trimbit_GADC = {

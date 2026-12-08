@@ -18,6 +18,7 @@ from PyQt5.QtWidgets import (
 )
 
 import os
+import functools
 from enum import Enum
 import shutil
 import glob
@@ -86,6 +87,22 @@ SLDO_GADC_RAMP_DOWN_SEQUENCES = {
     "Common_Functional_Test",
     "SLDOScan_GADC",
 }
+
+# Ph2_ACF prints this before each chip's monitoring values, e.g.
+# "Reading monitored data for [board/opticalGroup/hybrid/chip = 0/0/0/12]"
+MONITOR_CHIP_HEADER = re.compile(
+    r"data for \[board/opticalGroup/hybrid/chip = (\d+)/(\d+)/(\d+)/(\d+)\]"
+)
+
+
+def parseMonitorChipHeader(text):
+    """Return (board, opticalGroup, hybrid, chip) as ints from a monitoring
+    header line, or None if the line isn't one. ANSI codes must already be removed."""
+    match = MONITOR_CHIP_HEADER.search(text)
+    if match is None:
+        return None
+    return tuple(int(group) for group in match.groups())
+
 
 INJECTION_DELAY_TESTS = {
     "InjectionDelay",
@@ -831,6 +848,287 @@ class TestHandler(QObject):
             self.runwindow.ResultWidget.runtimes[i][self.testIndexTracker].setText(text)
         QApplication.processEvents()
 
+    @staticmethod
+    def sldoRampDownCurrents(target, start, step):
+        """Currents measured on the way down, rounded to 0.01 A: target, target-step,
+        ... and finally exactly `start`, even when the range isn't a whole number of
+        steps (6.0 -> 2.5 A in 0.2 A steps gives 6.0, 5.8, ..., 2.6, 2.5). Same
+        points as icicle's sweep, which the scan used before."""
+        n_steps = int(np.ceil(round(abs(target - start) / step, 6)))
+        direction = -1 if start < target else 1
+        currents = [round(target + direction * step * i, 2) for i in range(n_steps)]
+        currents.append(round(start, 2))
+        return currents
+
+    def waitProcessingEvents(self, seconds):
+        """Wait while keeping the GUI responsive (stop button, runtime label).
+        Returns early if the run is halted."""
+        end = time.time() + seconds
+        while time.time() < end and not self.halt:
+            QApplication.processEvents()
+            time.sleep(min(0.05, max(0.0, end - time.time())))
+        self.updateRuntimeLabel()
+
+    def runSLDOGADCRampDownStep(self, current, step_index, total_steps):
+        """Take the GADC readings for one ramp-down step, on every FC7 at once.
+
+        All LV channels must already be at `current` (the commanded value).
+        Runs one CMSITminiDAQ physics run per FC7 that has enabled modules, each
+        with that FC7's own XML, and waits for all of them. Output goes to
+        on_readyReadStandardOutput_GADCRampDown, which knows its FC7 and current
+        from functools.partial (not a lambda, which would bind late).
+        Returns the board names whose run failed (empty list if all succeeded).
+        """
+        cfg = self.activeSLDOGADCConfig()
+        physics_seconds = cfg["physics seconds"]
+        enable_temp = self.shouldStoreSLDOTemperature(current)
+        active_fc7s = sorted({fc7 for (fc7, _, _) in self.sldoGADCModuleMap})
+
+        # Kept on self so the QProcess objects aren't garbage-collected while running
+        self.sldoGADCProcesses = {}
+        # Per FC7: (optical group, hybrid, chip) the next value lines belong to
+        self.sldoGADCChipState = {fc7: None for fc7 in active_fc7s}
+        # Per FC7: incomplete last line of the previous output chunk
+        self.sldoGADCLineBuffer = {fc7: "" for fc7 in active_fc7s}
+
+        for fc7_index in active_fc7s:
+            board_name = self.firmware[fc7_index].getBoardName()
+            message = (
+                f"SLDOScan_GADC step {step_index + 1}/{total_steps}: physics run at "
+                f"{current} A on {board_name}"
+                + (" (with INTERNAL_NTC_ABS)" if enable_temp else "")
+            )
+            print(message)
+            self.outputString.emit(message, self.runwindow.ConsoleViews[fc7_index])
+
+            # Each FC7 has its own XML, written once here before its run starts
+            self.setSLDOTemperatureMonitoringInXML(fc7_index, enable_temp)
+
+            process = QProcess()
+            process.setProcessChannelMode(QtCore.QProcess.MergedChannels)
+            process.setWorkingDirectory(os.environ.get("PH2ACF_BASE_DIR") + "/test/")
+            process.readyReadStandardOutput.connect(
+                functools.partial(
+                    self.on_readyReadStandardOutput_GADCRampDown, fc7_index, current
+                )
+            )
+            self.sldoGADCProcesses[fc7_index] = process
+            process.start(
+                "CMSITminiDAQ",
+                [
+                    "-f",
+                    f"CMSIT_{board_name}_{self.currentTest}.xml",
+                    "-c",
+                    "physics",
+                    "-t",
+                    str(physics_seconds),
+                ],
+            )
+
+        # Wait for every FC7's run. Process events between short waits so the other
+        # runs' output is read and the runtime label keeps ticking.
+        while any(
+            p.state() != QProcess.NotRunning for p in self.sldoGADCProcesses.values()
+        ):
+            if self.halt:
+                # Stop button or over-temperature (urgentStop only kills run_processes)
+                self.killSLDOGADCProcesses()
+                break
+            for process in self.sldoGADCProcesses.values():
+                if process.state() != QProcess.NotRunning:
+                    process.waitForFinished(200)
+                    break
+            self.updateRuntimeLabel()
+            QApplication.processEvents()
+
+        # Read anything still buffered after the processes exited, including a
+        # last line without a trailing newline
+        QApplication.processEvents()
+        for fc7_index, process in self.sldoGADCProcesses.items():
+            if process.bytesAvailable() > 0:
+                self.on_readyReadStandardOutput_GADCRampDown(fc7_index, current)
+            self.flushSLDOGADCOutput(fc7_index, current)
+        if self.halt:
+            return [self.firmware[fc7].getBoardName() for fc7 in self.sldoGADCProcesses]
+
+        failed = []
+        for fc7_index, process in self.sldoGADCProcesses.items():
+            board_name = self.firmware[fc7_index].getBoardName()
+            if process.error() == QProcess.FailedToStart:
+                problem = "failed to start"
+            elif process.exitStatus() == QProcess.CrashExit:
+                problem = "crashed"
+            elif process.exitCode() != 0:
+                problem = f"exited with code {process.exitCode()}"
+            else:
+                continue
+            failed.append(board_name)
+            logger.error(
+                f"SLDOScan_GADC: physics run on {board_name} at {current} A {problem}; "
+                "its modules have no data for this step."
+            )
+
+        for i in range(len(self.firmware)):
+            self.runwindow.ResultWidget.ProgressBars[i][self.testIndexTracker].setValue(
+                int(100 * (step_index + 1) / total_steps)
+            )
+        self.updateRuntimeLabel()
+        return failed
+
+    @QtCore.pyqtSlot()
+    def on_readyReadStandardOutput_GADCRampDown(self, fc7_index, current):
+        """Output from one FC7's CMSITminiDAQ run during a ramp-down step.
+
+        Writes it to that FC7's output.txt and console, and records the monitoring
+        values in self.sldoGADC for the module they came from. Output can arrive
+        split mid-line, so the incomplete last line is kept until the next chunk
+        (or flushSLDOGADCOutput at the end of the run).
+        """
+        process = self.sldoGADCProcesses.get(fc7_index)
+        if process is None:
+            return
+        alltext = process.readAllStandardOutput().data().decode(errors="replace")
+        if not alltext:
+            return
+
+        fc7name = self.firmware[fc7_index].getBoardName()
+        try:
+            outpath = os.path.join(self.output_dir, fc7name, "output.txt")
+            os.makedirs(os.path.dirname(outpath), exist_ok=True)
+            with open(outpath, "a") as outputfile:
+                outputfile.write(alltext)
+        except Exception:
+            logger.error(f"Failed writing GADC output for {fc7name}")
+            logger.error(traceback.format_exc())
+
+        lines = (self.sldoGADCLineBuffer.get(fc7_index, "") + alltext).split("\n")
+        self.sldoGADCLineBuffer[fc7_index] = lines.pop()
+        for line in lines:
+            self.handleSLDOGADCLine(fc7_index, current, line)
+
+    def flushSLDOGADCOutput(self, fc7_index, current):
+        """Handle a last output line that had no trailing newline."""
+        line = self.sldoGADCLineBuffer.get(fc7_index, "")
+        self.sldoGADCLineBuffer[fc7_index] = ""
+        if line:
+            self.handleSLDOGADCLine(fc7_index, current, line)
+
+    def handleSLDOGADCLine(self, fc7_index, current, line):
+        """Show one output line on the FC7's console and record any SLDO value in it.
+
+        A bad line is logged and skipped so it can't stop the rest of the output
+        being read.
+        """
+        _, text = parseANSI(line.encode("ascii", errors="replace"))
+        self.outputString.emit(
+            text.decode("utf-8", errors="replace"),
+            self.runwindow.ConsoleViews[fc7_index],
+        )
+        try:
+            self.parseSLDOGADCLine(fc7_index, current, line)
+        except Exception:
+            logger.error(f"SLDOScan_GADC: could not parse output line {line!r}")
+            logger.error(traceback.format_exc())
+
+    def parseSLDOGADCLine(self, fc7_index, current, line):
+        """Record the SLDO value in one line of an FC7's monitoring output.
+
+        A "[board/opticalGroup/hybrid/chip = b/o/h/c]" header sets which chip the
+        following value lines belong to, separately for each FC7. VIN and VDD
+        values are scaled by the GADC multipliers (as in the old handler).
+        INTERNAL_NTC_ABS is stored only at the starting and target currents, but
+        every reading is checked against the chip temperature thresholds.
+        """
+        clean = re.compile(r"\x1B[@-_][0-?]*[ -/]*[@-~]").sub("", line)
+
+        header = parseMonitorChipHeader(clean)
+        if header is not None:
+            _, optical_group, hybrid, chip = header
+            self.sldoGADCChipState[fc7_index] = (optical_group, hybrid, chip)
+            return
+
+        match = re.search(
+            r"(\w+):\s*([-+]?\d*\.?\d+)\s*\+/-\s*([-+]?\d*\.?\d+)\s*([A-Za-z]+)",
+            clean,
+        )
+        if match is None or match.group(1) not in self.SLDO_GADC_QUANTITIES:
+            return
+        quantity = match.group(1)
+        value = float(match.group(2))
+        error = float(match.group(3))
+
+        state = self.sldoGADCChipState.get(fc7_index)
+        if state is None:
+            logger.error(
+                f"SLDOScan_GADC: {quantity} value on "
+                f"{self.firmware[fc7_index].getBoardName()} before any chip header: {clean.strip()}"
+            )
+            return
+        optical_group, hybrid, chip = state
+        module = self.lookupSLDOGADCModule(fc7_index, optical_group, hybrid)
+        if module is None:
+            key = (fc7_index, optical_group, hybrid)
+            if key not in self.sldoGADCUnknownWarned:
+                self.sldoGADCUnknownWarned.add(key)
+                logger.warning(
+                    f"SLDOScan_GADC: no enabled module for "
+                    f"{self.firmware[fc7_index].getBoardName()} optical group "
+                    f"{optical_group} hybrid {hybrid}; ignoring its values"
+                )
+            return
+        module_name = module.getModuleName()
+
+        if quantity == "INTERNAL_NTC_ABS":
+            if (value, error) == (44.086, 1.763):
+                # Known bad reading (also skipped by the normal test handler)
+                logger.warning(
+                    f"SLDOScan_GADC: ignoring known bad INTERNAL_NTC_ABS reading "
+                    f"for {module_name} chip {chip}"
+                )
+                return
+            self.checkSLDOGADCChipTemperature(module_name, chip, value)
+            if not self.shouldStoreSLDOTemperature(current):
+                return
+        else:
+            multiplier = site_settings.SLDOScan_GADC["multipliers"][quantity[:3]]
+            value *= multiplier
+            error *= multiplier
+
+        self.recordSLDOGADCValue(module_name, quantity, chip, current, value, error)
+
+    def checkSLDOGADCChipTemperature(self, module_name, chip, temperature):
+        """Update the run window's temperature light from a chip NTC reading.
+
+        Above Emergency_Threshold the light goes red, which calls urgentStop()
+        and sets self.halt; the step runner then kills its CMSITminiDAQ runs.
+        Matters most on multi-module (Tessie) stations, where every module is at
+        the full scan current at once.
+        """
+        if temperature > site_settings.Emergency_Threshold:
+            logger.error(
+                f"SLDOScan_GADC: {module_name} chip {chip} at {temperature} C is above "
+                f"Emergency_Threshold ({site_settings.Emergency_Threshold} C); stopping"
+            )
+            self.runwindow.updateTempIndicator("red")
+        elif temperature > site_settings.Warning_Threshold:
+            logger.warning(
+                f"SLDOScan_GADC: {module_name} chip {chip} at {temperature} C is above "
+                f"Warning_Threshold ({site_settings.Warning_Threshold} C)"
+            )
+            if not self.halt:  # don't turn a red (stopped) light back to orange
+                self.runwindow.updateTempIndicator("orange")
+
+    def killSLDOGADCProcesses(self):
+        """Kill the ramp-down step's CMSITminiDAQ runs (used when the run halts)."""
+        for process in getattr(self, "sldoGADCProcesses", {}).values():
+            try:
+                process.readyReadStandardOutput.disconnect()
+            except Exception:
+                pass
+            if process.state() != QProcess.NotRunning:
+                process.kill()
+                process.waitForFinished(1000)
+
     def isSLDOGADCRampDownOnly(self):
         """True when SLDOScan_GADC should run in ramp-down-only mode for this sequence."""
         return (
@@ -847,6 +1145,8 @@ class TestHandler(QObject):
         normal up+down SLDOScan_GADC (which share SLDOScan_GADC) are unaffected.
         """
         self.resetSLDOGADCData()
+        self.sldoGADCModuleMap = self.buildSLDOGADCModuleMap()
+        self.resetSLDOGADCModuleData()
 
         starting_voltages = [
             np.abs(getattr(module["hv"], "voltage"))
@@ -864,22 +1164,28 @@ class TestHandler(QObject):
             module_key = "1x2"
         scan_cfg = site_settings.SLDOScan_GADC_RampDown[module_key]
 
-        self.ProgressValue = 0
-        total_steps = 1 + np.ceil(
-            np.abs(scan_cfg["target current"] - scan_cfg["starting current"])
-            / scan_cfg["step size"]
+        settle_seconds = site_settings.SLDOScan_GADC_RampDown.get("settle seconds", 1.0)
+        ramp_currents = self.sldoRampDownCurrents(
+            scan_cfg["target current"],
+            scan_cfg["starting current"],
+            scan_cfg["step size"],
         )
+        total_steps = len(ramp_currents)
         for i in range(len(self.firmware)):
             self.runwindow.ResultWidget.ProgressBars[i][
                 self.testIndexTracker
             ].setValue(0)
+
+        if self.halt:
+            return
 
         self.instruments.lv_on(
             voltage=scan_cfg["voltage"],
             current=scan_cfg["starting current"],
         )
 
-        # Ramp up without measuring
+        # Ramp up without measuring. icicle ramps the modules one after another,
+        # which is fine here since nothing is measured.
         self.instruments.lv_sweep(
             target=scan_cfg["target current"],
             delay=0.1,
@@ -889,19 +1195,36 @@ class TestHandler(QObject):
         )
         self.updateRuntimeLabel()
 
-        # Measure with the GADC at each step on the way down
-        self.instruments.lv_sweep(
-            target=scan_cfg["starting current"],
-            delay=0.1,
-            set_property="current",
-            measure=True,
-            step_size=scan_cfg["step size"],
-            execute_each_step=lambda: self.GADC_execute_each_step(
-                "down", total_steps
-            ),
-        )
+        # Ramp down with every LV channel at the same current at each step:
+        # set all channels, let them settle, then measure on every FC7 at once.
+        failed_steps = {}
+        for step_index, current in enumerate(ramp_currents):
+            if self.halt:
+                break
+            self.instruments.lv_on(voltage=scan_cfg["voltage"], current=current)
+            self.waitProcessingEvents(settle_seconds)
+            if self.halt:
+                break
+            failed = self.runSLDOGADCRampDownStep(current, step_index, total_steps)
+            if failed:
+                failed_steps[current] = failed
 
         self.instruments.lv_off()
+
+        if self.halt:
+            logger.error(
+                "SLDOScan_GADC stopped (stop button or chip over-temperature); "
+                "LV turned off, no results written."
+            )
+            return
+        if failed_steps:
+            logger.error(
+                "SLDOScan_GADC finished with failed physics runs: "
+                + "; ".join(
+                    f"{current} A: {', '.join(boards)}"
+                    for current, boards in failed_steps.items()
+                )
+            )
 
         for i in range(len(self.firmware)):
             self.runwindow.ResultWidget.ProgressBars[i][
@@ -909,35 +1232,59 @@ class TestHandler(QObject):
             ].setValue(100)
         self.updateRuntimeLabel()
 
-        # Build plot rows from the recorded GADC data (keyed by set current) rather
-        # than lv_sweep's return value, which differs between icicle versions.
-        # The CSV keeps the usual 6-row layout (up rows, then down rows); the
-        # ramp-up rows are NaN since nothing is measured on the way up.
-        for datatype in ("VDDD", "VDDA"):
-            vdd_data = getattr(self, f"{datatype}down")
-            vin_data = getattr(self, f"VIN{datatype[-1]}down")
-            for channel in self.instruments._module_dict:
-                for chip in vdd_data[channel]:
-                    vin_chip = vin_data[channel].get(chip, {})
-                    currents = [c for c in vdd_data[channel][chip] if c in vin_chip]
+        self.writeSLDOGADCRampDownResults()
+        self.SLDOScanFinished()
+
+    def writeSLDOGADCRampDownResults(self):
+        """Write each module's SLDO and temperature CSVs (and plots) from its own data.
+
+        Same file names and 6-row layout as before (up rows, then down rows); the
+        ramp-up rows are NaN since nothing is measured on the way up.
+        """
+        for module in self.sldoGADCModuleMap.values():
+            module_name = module.getModuleName()
+            chips = self.getSLDOGADCChips(module_name)
+            if not chips:
+                logger.error(f"SLDOScan_GADC: no data recorded for module {module_name}")
+                continue
+            for chip in chips:
+                for datatype in ("VDDD", "VDDA"):
+                    vdd_currents, vdd_values, _ = self.getSLDOGADCSeries(
+                        module_name, datatype, chip
+                    )
+                    vin_currents, vin_values, _ = self.getSLDOGADCSeries(
+                        module_name, f"VIN{datatype[-1]}", chip
+                    )
+                    vin_by_current = dict(zip(vin_currents, vin_values))
+                    currents = [c for c in vdd_currents if c in vin_by_current]
                     if not currents:
                         logger.warning(
-                            f"No GADC {datatype} ramp-down data for chip {chip} on {channel}"
+                            f"SLDOScan_GADC: no {datatype} data for {module_name} chip {chip}"
                         )
                         continue
+                    vdd_by_current = dict(zip(vdd_currents, vdd_values))
                     no_data = [float("nan")] * len(currents)
                     data = [
                         no_data,
                         no_data,
                         no_data,
                         currents,
-                        [float(vin_chip[c]) for c in currents],
-                        [float(vdd_data[channel][chip][c]) for c in currents],
+                        [vin_by_current[c] for c in currents],
+                        [vdd_by_current[c] for c in currents],
                     ]
-                    self.makeSLDOPlot(
-                        data, f"{datatype}_ROC{int(chip)}", "GADC"
+                    self.makeSLDOPlot(data, f"{datatype}_ROC{chip}", "GADC", module=module)
+
+                ntc_currents, ntc_values, ntc_errors = self.getSLDOGADCSeries(
+                    module_name, "INTERNAL_NTC_ABS", chip
+                )
+                if ntc_currents:
+                    no_data = [float("nan")] * len(ntc_currents)
+                    self.makeSLDOTemperatureCSV(
+                        [no_data, no_data, no_data, ntc_currents, ntc_values, ntc_errors],
+                        str(chip),
+                        "GADC",
+                        module=module,
                     )
-        self.SLDOScanFinished()
 
     def runSingleTest(self, testName, nextTest=None):
         self.starttime = time.time()
@@ -1955,22 +2302,24 @@ created by Ph2_ACF is empty."
                         sensor = output[8]
                         sensorMeasure = sensor[3:]
 
+                        # "44.086 +/- 1.763 °C" is a known bad reading: skip it (and empty ones)
                         if (
                             sensorMeasure != ""
-                            or sensorMeasure != "44.086 +/- 1.763 °C"
+                            and sensorMeasure != "44.086 +/- 1.763 °C"
                         ):
                             temp = float(sensorMeasure.split("+")[0].strip())
                             self.tempHistory[self.tempindex] = temp
+                            # Check the emergency threshold first; it is the higher one
                             if any(
-                                num > site_settings.Warning_Threshold
-                                for num in self.tempHistory
-                            ):
-                                self.runwindow.updateTempIndicator("orange")
-                            elif any(
                                 num > site_settings.Emergency_Threshold
                                 for num in self.tempHistory
                             ):
                                 self.runwindow.updateTempIndicator("red")
+                            elif any(
+                                num > site_settings.Warning_Threshold
+                                for num in self.tempHistory
+                            ):
+                                self.runwindow.updateTempIndicator("orange")
                             else:
                                 self.runwindow.updateTempIndicator("green")
                         else:
@@ -1978,7 +2327,7 @@ created by Ph2_ACF is empty."
                             self.tempHistory[self.tempindex] = 0.0
                             if not all(self.tempHistory):
                                 self.runwindow.updateTempIndicator("off")
-                        self.tempindex = self.tempindex + 1 % self.numChips
+                        self.tempindex = (self.tempindex + 1) % self.numChips
 
                     except Exception as e:
                         logger.error("Failed due to {0}".format(e))
@@ -1998,22 +2347,24 @@ created by Ph2_ACF is empty."
                             sensorMeasure0 += " °C"
                             sensorMeasure = sensorMeasure0.replace("+-", "+/-")
 
+                            # "44.086 +/- 1.763 °C" is a known bad reading: skip it (and empty ones)
                             if (
                                 sensorMeasure != ""
-                                or sensorMeasure != "44.086 +/- 1.763 °C"
+                                and sensorMeasure != "44.086 +/- 1.763 °C"
                             ):
                                 temp = float(sensorMeasure.split("+")[0].strip())
                                 self.tempHistory[self.tempindex] = temp
+                                # Check the emergency threshold first; it is the higher one
                                 if any(
-                                    num > site_settings.Warning_Threshold
-                                    for num in self.tempHistory
-                                ):
-                                    self.runwindow.updateTempIndicator("orange")
-                                elif any(
                                     num > site_settings.Emergency_Threshold
                                     for num in self.tempHistory
                                 ):
                                     self.runwindow.updateTempIndicator("red")
+                                elif any(
+                                    num > site_settings.Warning_Threshold
+                                    for num in self.tempHistory
+                                ):
+                                    self.runwindow.updateTempIndicator("orange")
                                 else:
                                     self.runwindow.updateTempIndicator("green")
                             else:
@@ -2437,6 +2788,96 @@ created by Ph2_ACF is empty."
                     )
         self.GADC_meas_chip = None
         self.SLDOfilelist = []
+        self.SLDOfilesByModule = {}
+
+    def buildSLDOGADCModuleMap(self):
+        """Map (fc7 index, optical group, hybrid) to each enabled module.
+
+        Ph2_ACF identifies a chip by board/opticalGroup/hybrid/chip. The board
+        number comes from the FC7's own XML (often 0 on every FC7), so the FC7 is
+        taken from which CMSITminiDAQ process printed the line instead. The optical
+        group and hybrid IDs match what GenerateXMLConfig writes into the XML
+        (getOpticalGroupID() and getFMCPort()). Disabled modules are left out,
+        as they are left out of the XML.
+        """
+        module_map = {}
+        for fc7_index, beboard in enumerate(self.firmware):
+            for module in beboard.getModules():
+                if not self._module_is_enabled(module):
+                    continue
+                key = (
+                    fc7_index,
+                    int(module.getOpticalGroup().getOpticalGroupID()),
+                    int(module.getFMCPort()),
+                )
+                if key in module_map:
+                    logger.error(
+                        f"SLDOScan_GADC: modules {module_map[key].getModuleName()} and "
+                        f"{module.getModuleName()} both map to FC7 {fc7_index}, "
+                        f"optical group {key[1]}, hybrid {key[2]}"
+                    )
+                    continue
+                module_map[key] = module
+        logger.info(
+            "SLDOScan_GADC module map: "
+            + ", ".join(
+                f"{self.firmware[fc7].getBoardName()} OG{og} H{hybrid} -> {module.getModuleName()}"
+                for (fc7, og, hybrid), module in module_map.items()
+            )
+        )
+        return module_map
+
+    def lookupSLDOGADCModule(self, fc7_index, optical_group, hybrid):
+        """Module for a monitoring line from FC7 fc7_index, or None if unknown."""
+        return self.sldoGADCModuleMap.get(
+            (fc7_index, int(optical_group), int(hybrid))
+        )
+
+    # Quantities stored per module in ramp-down mode
+    SLDO_GADC_QUANTITIES = ("VDDD", "VDDA", "VIND", "VINA", "INTERNAL_NTC_ABS")
+
+    @staticmethod
+    def sldoCurrentKey(current):
+        """Key for a scan step: the commanded current rounded to 0.01 A, so the
+        same step always gives the same key (no read-back noise like 2.4999)."""
+        return round(float(current), 2)
+
+    def resetSLDOGADCModuleData(self):
+        """Clear the per-module ramp-down data:
+        self.sldoGADC[module_name][quantity][chip][current] = (value, error)
+        with chip an int and current from sldoCurrentKey()."""
+        self.sldoGADC = {}
+        # (fc7, optical group, hybrid) already warned about as having no module
+        self.sldoGADCUnknownWarned = set()
+
+    def recordSLDOGADCValue(self, module_name, quantity, chip, current, value, error):
+        """Store one measurement. A repeat for the same step overwrites the earlier
+        one, so there is one value per module, quantity, chip and step."""
+        if quantity not in self.SLDO_GADC_QUANTITIES:
+            raise ValueError(f"Unknown SLDO GADC quantity {quantity}")
+        chips = self.sldoGADC.setdefault(module_name, {}).setdefault(quantity, {})
+        chips.setdefault(int(chip), {})[self.sldoCurrentKey(current)] = (
+            float(value),
+            float(error),
+        )
+
+    def getSLDOGADCSeries(self, module_name, quantity, chip):
+        """(currents, values, errors) for one module, quantity and chip, in the
+        order the steps were measured. Empty lists if nothing was recorded."""
+        points = (
+            self.sldoGADC.get(module_name, {}).get(quantity, {}).get(int(chip), {})
+        )
+        currents = list(points)
+        values = [points[c][0] for c in currents]
+        errors = [points[c][1] for c in currents]
+        return currents, values, errors
+
+    def getSLDOGADCChips(self, module_name):
+        """Sorted chip IDs with any recorded data for a module."""
+        chips = set()
+        for per_chip in self.sldoGADC.get(module_name, {}).values():
+            chips.update(per_chip)
+        return sorted(chips)
 
     def shouldStoreSLDOTemperature(self, current):
         module_key = self.master.module_in_use.split(" ")[-1].lower()
@@ -2802,10 +3243,22 @@ created by Ph2_ACF is empty."
             return
 
         tree.write(xml_path)
-    def makeSLDOPlot(self, total_result: np.ndarray, pin: str, method: str):
+    def addSLDOFile(self, moduleName, csvfilename):
+        """Remember an SLDO CSV for the ROOT conversion, overall and per module."""
+        if csvfilename not in self.SLDOfilelist:
+            self.SLDOfilelist.append(csvfilename)
+        if not hasattr(self, "SLDOfilesByModule"):
+            self.SLDOfilesByModule = {}
+        module_files = self.SLDOfilesByModule.setdefault(moduleName, [])
+        if csvfilename not in module_files:
+            module_files.append(csvfilename)
+
+    def makeSLDOPlot(self, total_result: np.ndarray, pin: str, method: str, module=None):
         """total_result rows: up current, up Vin, up VDD, down current, down Vin, down VDD.
-        Ramp-up rows that are all NaN (ramp-down-only scans) are not plotted."""
-        for module in self.enabled_modules():
+        Ramp-up rows that are all NaN (ramp-down-only scans) are not plotted.
+        With `module`, writes only that module's files; otherwise (older callers)
+        writes the same data for every enabled module."""
+        for module in [module] if module is not None else self.enabled_modules():
             moduleName = module.getModuleName()
             fc7name = module.getOpticalGroup().getBeBoard().getBoardName()
             filename = "{0}/SLDOCurve_Module_{1}_{2}_{3}.svg".format(
@@ -2814,7 +3267,7 @@ created by Ph2_ACF is empty."
             csvfilename = "{0}/SLDOCurve_Module_{1}_{2}_{3}.csv".format(
                 os.path.join(self.output_dir, fc7name), moduleName, pin, method
             )
-            self.SLDOfilelist.append(csvfilename)
+            self.addSLDOFile(moduleName, csvfilename)
             # The pin is passed here, so we can use that as the key in the chipmap dict from settings.py
             total_result_stacked = np.vstack(total_result)
             os.makedirs(os.path.dirname(csvfilename), exist_ok=True)
@@ -2852,11 +3305,14 @@ created by Ph2_ACF is empty."
             plt.ylabel("Voltage (V)")
             plt.legend()
             plt.savefig(filename)
+            plt.close()  # many modules x chips would otherwise pile up open figures
 
             self.figurelist[moduleName] = [filename]
 
-    def makeSLDOTemperatureCSV(self, total_result: np.ndarray, chip: str, method: str):
-        for module in self.enabled_modules():
+    def makeSLDOTemperatureCSV(self, total_result: np.ndarray, chip: str, method: str, module=None):
+        """With `module`, writes only that module's file; otherwise (older callers)
+        writes the same data for every enabled module."""
+        for module in [module] if module is not None else self.enabled_modules():
             moduleName = module.getModuleName()
             fc7name = module.getOpticalGroup().getBeBoard().getBoardName()
 
@@ -2864,7 +3320,7 @@ created by Ph2_ACF is empty."
                 os.path.join(self.output_dir, fc7name), moduleName, chip, method
             )
 
-            self.SLDOfilelist.append(csvfilename)
+            self.addSLDOFile(moduleName, csvfilename)
 
             total_result_stacked = np.vstack(total_result)
             os.makedirs(os.path.dirname(csvfilename), exist_ok=True)
@@ -3049,7 +3505,10 @@ created by Ph2_ACF is empty."
             self.runTest()
 
     def SLDOScanFinished(self):
-        for channel in self.instruments._module_dict:
+        # Ramp-down mode writes its own temperature CSVs per module
+        # (writeSLDOGADCRampDownResults); the loop below is for the other SLDO scans.
+        ramp_down_mode = self.isSLDOGADCRampDownOnly()
+        for channel in [] if ramp_down_mode else self.instruments._module_dict:
             for chip in self.INTERNAL_NTC_ABSdown[channel]:
                 if chip not in self.INTERNAL_NTC_ABSdownError[channel]:
                     continue
@@ -3087,8 +3546,15 @@ created by Ph2_ACF is empty."
                 )
             )
 
+            # Ramp-down mode: only this module's CSVs, so its ROOT file can't pick
+            # up another module's data
+            module_files = (
+                getattr(self, "SLDOfilesByModule", {}).get(moduleName, [])
+                if ramp_down_mode
+                else self.SLDOfilelist
+            )
             SLDO_CSV_to_ROOT2(
-                moduleName, module_canvas_path, self.SLDOfilelist, os.path.join(self.output_dir,fc7name)
+                moduleName, module_canvas_path, module_files, os.path.join(self.output_dir,fc7name)
             )
 
         self.validateTest()
