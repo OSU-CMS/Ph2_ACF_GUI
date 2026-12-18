@@ -3,7 +3,7 @@ import logging
 from MonitoringSettings import Monitor_SleepTime
 from pathlib import Path
 
-CONFIG_VER = 10
+CONFIG_VER = 11
 
 # Customize the logging configuration
 logging.basicConfig(
@@ -114,7 +114,7 @@ SLDOScan_GADC = {
 	},
 	"quad":{
 		"voltage":2.98,
-		"starting current":7.2,
+		"starting current":6.0,
 		"target current":8.0,
 		"step size":.2
 	},
@@ -136,7 +136,7 @@ SLDOScan_GADC_RampDown = {
 	"quad":{
 		"voltage":2.98,
 		"starting current":6.0,
-		"target current":10.0,
+		"target current":8.0,
 		"step size":.2
 	},
     "physics seconds": 1.5*int(Monitor_SleepTime['SLDOScan_GADC'])/1000,
